@@ -21,8 +21,26 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GOOGLE_DOC_WEBHOOK_URL = os.getenv("GOOGLE_DOC_WEBHOOK_URL")
 OUTPUT_JSON_FILE = os.getenv("OUTPUT_JSON_FILE", "history_output.json")
 
-# กำหนดชื่อยศที่อนุญาตให้ใช้คำสั่งบอท (แก้ชื่อให้ตรงกับยศในเซิร์ฟเวอร์ของคุณได้เลย)
+# 1. กำหนดชื่อยศที่อนุญาตให้ใช้คำสั่งบอท (!scan, !rename, !clear, !timer)
 ALLOWED_ROLES = ["แอดมิน", "Admin", "หัวกิลด์", "รองหัวกิลด์"]
+
+# 2. กำหนดกลุ่มห้องแปลภาษาอัตโนมัติข้ามห้อง (แยกได้หลายกลุ่ม ไม่ปนกัน)
+# วิธีใช้: "ชื่อกลุ่ม": { Channel_ID: "ชื่อภาษา", ... }
+TRANSLATE_GROUPS: dict[str, dict[int, str]] = {
+    "general": {
+        1586046719353946264: "Thai",        # ID ห้องแชททั่วไป (ไทย)
+        1583224559824412732: "Chinese",     # ID ห้องแชททั่วไป (จีน)
+        1578335300613046302: "Indonesian",  # ID ห้องแชททั่วไป (อินโด)
+        1578335014259785828: "English",     # ID ห้องแชททั่วไป (อังกฤษ)
+        1567938780873105519: "Vietnamese",  # ID ห้องแชททั่วไป (เวียดนาม)
+
+    },
+    "war_room": {
+        555555555555555555: "Thai",        # ID ห้องวางแผนวอร์ (ไทย)
+        666666666666666666: "Chinese",     # ID ห้องวางแผนวอร์ (จีน)
+        777777777777777777: "Indonesian",  # ID ห้องวางแผนวอร์ (อินโด)
+    },
+}
 
 if not DISCORD_TOKEN or not GEMINI_API_KEY:
     raise ValueError("กรุณากรอก DISCORD_TOKEN และ GEMINI_API_KEY ให้เรียบร้อยก่อนรัน")
@@ -41,10 +59,8 @@ def can_use_bot(member: discord.Member | discord.User) -> bool:
     """เช็กว่าผู้ใช้มีสิทธิ์สั่งงานคำสั่งของบอทหรือไม่"""
     if not isinstance(member, discord.Member):
         return False
-    # เจ้าของเซิร์ฟเวอร์ หรือคนที่มีสิทธิ์ Administrator ใช้ได้เสมอ
     if member.guild_permissions.administrator or member == member.guild.owner:
         return True
-    # เช็กว่ามีชื่อยศตรงกับที่กำหนดไว้ใน ALLOWED_ROLES หรือไม่
     return any(role.name in ALLOWED_ROLES for role in member.roles)
 
 
@@ -92,6 +108,134 @@ async def scan_image_with_gemini(session: aiohttp.ClientSession, image_url: str,
             else:
                 print(f"[ERROR] สแกนรูปล้มเหลว ({image_url}): {e}")
                 return None
+
+
+def find_translate_group(channel_id: int) -> dict[int, str] | None:
+    """หาว่าห้องนี้อยู่ในกลุ่มแปลภาษาไหน"""
+    for group in TRANSLATE_GROUPS.values():
+        if channel_id in group:
+            return group
+    return None
+
+
+async def translate_text_multi(text: str, source_lang: str, target_langs: list[str], max_retries: int = 2) -> dict[str, str]:
+    """ให้ Gemini AI แปลข้อความครั้งเดียวเป็นครบทุกภาษาเป้าหมาย ออกมาเป็น JSON"""
+    langs_str = ", ".join(target_langs)
+    prompt = (
+        f"You are a natural, gaming-savvy Discord chat translator.\n"
+        f"Translate the following message from {source_lang} into these languages: {langs_str}.\n"
+        f"Keep gaming slang, names, numbers, mentions, emojis, and tone natural.\n"
+        f"Return ONLY a valid JSON object where each key is the exact language name from [{langs_str}] "
+        f"and the value is the translated string.\n\n"
+        f"Message: {text}"
+    )
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = await asyncio.to_thread(
+                ai_client.models.generate_content,
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                ),
+            )
+            data = json.loads(response.text)
+            if isinstance(data, dict):
+                return data
+            return {}
+        except Exception as e:
+            err_text = str(e)
+            if ("503" in err_text or "429" in err_text or "UNAVAILABLE" in err_text) and attempt < max_retries:
+                await asyncio.sleep(2)
+            else:
+                print(f"[ERROR] แปลภาษาล้มเหลว: {e}")
+                return {}
+    return {}
+
+
+async def get_or_create_webhook(channel: discord.TextChannel) -> discord.Webhook | None:
+    """ดึง Webhook เดิมของบอทในห้องนั้น หรือสร้างใหม่ถ้ายังไม่มี"""
+    try:
+        webhooks = await channel.webhooks()
+        for wh in webhooks:
+            if wh.name == "KimzaTranslator":
+                return wh
+        return await channel.create_webhook(name="KimzaTranslator")
+    except discord.Forbidden:
+        print(f"[WARN] บอทไม่มีสิทธิ์ Manage Webhooks ในห้อง #{channel.name}")
+        return None
+    except Exception as e:
+        print(f"[ERROR] สร้าง/ดึง Webhook ในห้อง #{channel.name} ไม่สำเร็จ: {e}")
+        return None
+
+
+async def handle_multi_channel_translate(message: discord.Message):
+    """จัดการแปลข้อความข้ามห้องอัตโนมัติเฉพาะภายในกลุ่มเดียวกัน"""
+    if message.webhook_id is not None or message.author.bot:
+        return
+
+    group = find_translate_group(message.channel.id)
+    if not group:
+        return
+
+    # ข้ามคำสั่งบอท
+    if message.content.startswith("!"):
+        return
+
+    has_text = bool(message.content and message.content.strip())
+    attachment_urls = [att.url for att in message.attachments]
+    if not has_text and not attachment_urls:
+        return
+
+    src_channel_id = message.channel.id
+    source_lang = group[src_channel_id]
+    # ดึงเฉพาะห้องอื่นที่อยู่ในกลุ่มเดียวกันเท่านั้น
+    target_items = [(cid, lang) for cid, lang in group.items() if cid != src_channel_id]
+    if not target_items:
+        return
+
+    target_langs = list({lang for _, lang in target_items})
+
+    # แปลข้อความครั้งเดียวเป็นครบทุกภาษาในกลุ่ม
+    translations = {}
+    if has_text:
+        translations = await translate_text_multi(message.content.strip(), source_lang, target_langs)
+
+    author_name = message.author.display_name
+    avatar_url = message.author.display_avatar.url if message.author.display_avatar else None
+    att_text = "\n" + "\n".join(attachment_urls) if attachment_urls else ""
+
+    for target_cid, target_lang in target_items:
+        target_channel = client.get_channel(target_cid)
+        if not isinstance(target_channel, discord.TextChannel):
+            continue
+
+        translated_content = translations.get(target_lang, message.content.strip() if has_text else "")
+        final_text = f"{translated_content}{att_text}".strip()
+        if not final_text:
+            continue
+
+        webhook = await get_or_create_webhook(target_channel)
+        if webhook:
+            try:
+                await webhook.send(
+                    content=final_text,
+                    username=f"{author_name} [{source_lang}]",
+                    avatar_url=avatar_url,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception as e:
+                print(f"[ERROR] ส่ง Webhook ไปห้อง #{target_channel.name} ไม่สำเร็จ: {e}")
+        else:
+            # สำรองกรณีไม่มีสิทธิ์ Manage Webhooks
+            try:
+                await target_channel.send(
+                    f"**{author_name} [{source_lang}]:** {final_text}",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception as e:
+                print(f"[ERROR] ส่งข้อความแปลไปห้อง #{target_channel.name} ไม่สำเร็จ: {e}")
 
 
 async def update_discord_nickname(
@@ -244,7 +388,6 @@ intents.message_content = True
 intents.members = True
 client = discord.Client(intents=intents)
 
-# เก็บ ID ของคนที่ถูกเปลี่ยนชื่อจากรูปแรกไปแล้ว (จะรีเซ็ตเมื่อปิด-เปิดบอทใหม่)
 renamed_users = set()
 
 
@@ -276,9 +419,11 @@ async def auto_rename_from_first_image(message: discord.Message):
 
 @client.event
 async def on_ready():
+    total_rooms = sum(len(g) for g in TRANSLATE_GROUPS.values())
     print("=" * 50)
     print(f"บอทออนไลน์พร้อมใช้งานแล้ว: {client.user}")
     print(f"ยศที่อนุญาตให้ใช้คำสั่ง: {', '.join(ALLOWED_ROLES)} (และ Administrator)")
+    print(f"กลุ่มแปลภาษา: {len(TRANSLATE_GROUPS)} กลุ่ม (รวม {total_rooms} ห้อง)")
     print("คำสั่งในห้อง Discord:")
     print("  !scan / !scan 50 / !scan all       -> สแกนเก็บข้อมูลเข้า Google Docs + JSON")
     print("  !rename / !rename 50 / !rename all -> สแกนย้อนหลังเพื่อเปลี่ยนชื่อ (ยึดรูปแรก)")
@@ -290,7 +435,7 @@ async def on_ready():
 
 @client.event
 async def on_message(message: discord.Message):
-    if message.author == client.user:
+    if message.author == client.user or message.webhook_id is not None:
         return
 
     # --- 1. คำสั่ง !timer ---
@@ -472,7 +617,12 @@ async def on_message(message: discord.Message):
             await message.channel.send(file=discord.File(OUTPUT_JSON_FILE))
         return
 
-    # --- 5. ฟังก์ชันเสริม: ทำงานอัตโนมัติเมื่อมีคนส่งรูปใหม่เข้ามา ---
+    # --- 5. ระบบแปลภาษาอัตโนมัติข้ามห้อง (รองรับหลายกลุ่ม) ---
+    if find_translate_group(message.channel.id) is not None:
+        await handle_multi_channel_translate(message)
+        return
+
+    # --- 6. ฟังก์ชันเสริม: ทำงานอัตโนมัติเมื่อมีคนส่งรูปใหม่เข้ามา (นอกห้องแปลภาษา) ---
     await auto_rename_from_first_image(message)
 
 
