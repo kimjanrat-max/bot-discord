@@ -1,0 +1,14 @@
+# ความลับ / API Keys (ห้ามอัปโหลดขึ้น GitHub เด็ดขาด)
+.env
+
+# ไฟล์ขยะของ Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# ไฟล์ผลลัพธ์ที่บอทสร้างขึ้นเอง
+history_output.json
+
+# Virtual Environment (ถ้ามี)
+venv/
+.venv/
